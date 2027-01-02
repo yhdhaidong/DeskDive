@@ -651,3 +651,110 @@ fn gemini_live_reconnects_once_with_handoff_digest_when_handle_is_missing() {
         assert_eq!(doc["turns_executed"].uint(), 2);
     }
 }
+
+#[test]
+fn brain_only_coordinates_accept_unambiguous_forms_and_fail_closed_with_debug_diagnostics() {
+    const DONE: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const OK: &str = r#"{"action":{"kind":"move","x":0.5,"y":0.5}}|move|0.5,0.5
+{"coordinates":null,"update":null,"workflow":null,"post_action":null,"return_observation":null,"action":{"kind":"move","x":0.5,"y":0.5,"button":null,"count":null}}|move|0.5,0.5
+{"action":{"kind":"move","coordinates":[0.25,0.75]}}|move|0.25,0.75
+{"action":{"kind":"click","coordinates":{"x":500,"y":250}}}|click|0.5,0.25
+{"coordinates":[0.5,0.5],"action":{"kind":"move"}}|move|0.5,0.5
+{"coordinates":{"x":500,"y":500},"action":{"kind":"move"}}|move|0.5,0.5
+{"coordinates":{"x":0.4,"y":0.6},"action":{"move":{}}}|move|0.4,0.6"#;
+    let srv = FakeHttpServer::start(|i, req| {
+        if i > 0 {
+            return (200, chat(&["Moved."]));
+        }
+        let body = json(&req.body);
+        let ap = &body["tools"].array()[0]["function"]["parameters"]["properties"]["action"]["properties"];
+        assert!(ap.get("kind").is_some() && ap.get("x").is_some() && ap.get("y").is_some());
+        let t: String = OK
+            .lines()
+            .enumerate()
+            .map(|(k, r)| tool_turn_idx(k, r.split('|').next().unwrap()))
+            .collect();
+        (200, format!("{t}{DONE}"))
+    });
+    let doc = d("coords-ok", "openai-compat", &srv.url(), "", "brain");
+    let eff = doc["effects"].array();
+    assert_eq!((doc["text"].text(), eff.len()), ("Moved.", 7));
+    for (k, row) in OK.lines().enumerate() {
+        let v: Vec<_> = row.split('|').collect();
+        let (x, y) = v[2].split_once(',').unwrap();
+        let exp = json(&format!(r#"{{"x":{x},"y":{y}}}"#));
+        assert_eq!(eff[k]["action"][v[1]]["target"]["point"], exp);
+    }
+    const BAD: &str = r#"{"coordinates":[0.5],"action":{"kind":"move"}}|[0.5]|
+{"coordinates":[0.5,0.5,0.5],"action":{"kind":"move"}}|[0.5, 0.5, 0.5]|
+{"coordinates":["SECRET_COORD","0.5"],"action":{"kind":"move"}}|string(len=12)|SECRET_COORD
+{"coordinates":{"x":0.5,"y":0.5,"z":0.5},"action":{"kind":"move"}}|z: 0.5|
+{"coordinates":"SECRET_SPACE","action":{"kind":"move","x":0.5,"y":0.5}}|string(len=12)|SECRET_SPACE
+{"coordinates":[-0.1,0.5],"action":{"kind":"move"}}|outside|
+{"coordinates":[1920,1080],"action":{"kind":"move"}}|outside|
+{"coordinates":[0.5,0.5],"action":{"kind":"move","x":0.1,"y":0.2}}|[0.5, 0.5]|
+{"coordinates":[0.5,0.5],"action":{"kind":"text","text":"TOP_SECRET_KEYSTROKES"}}|text: string(len=21)|TOP_SECRET_KEYSTROKES"#;
+    let dbg = ["--log", "deskdive=debug"];
+    let run_one = |tag: &str, args: String, roi: bool, code: i32| {
+        let s = FakeHttpServer::start(move |i, _| {
+            (200, [tool_turn(i, &args, ""), chat(&["ok"])][i].clone())
+        });
+        let sb = TempSandbox::new(tag);
+        if roi {
+            let r = r#""roi":{"x":2,"y":4,"width":8,"height":8}"#;
+            sb.write(
+                "obs.json",
+                &valid_jpeg_observation_json().replace("\"roi\":null", r),
+            );
+        }
+        let opt = ["", "[control]\ndecode_error_limit=1\n"][code as usize];
+        let cfg = config("openai-compat", &s.url(), opt, "brain");
+        output(sb.run(&cfg).args(dbg), code)
+    };
+    for (idx, row) in BAD.lines().enumerate() {
+        let v: Vec<_> = row.split('|').collect();
+        let out = run_one(&format!("bad-{idx}"), v[0].into(), false, 1);
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("rejected tool call arguments") && err.contains(v[1]),
+            "{err}"
+        );
+        assert!(v[2].is_empty() || (!err.contains(v[2]) && !text(&out.stdout).contains(v[2])));
+    }
+    let roi_a =
+        r#"{"coordinates":{"view_normalized":1},"action":{"kind":"move","coordinates":[0.5,0.5]}}"#;
+    let roi_ok = json(str_out(&run_one("roi-ok", roi_a.into(), true, 0).stdout));
+    let pt = &roi_ok["effects"].array()[0]["action"]["move"]["target"]["point"];
+    assert_eq!(*pt, json(r#"{"x":0.40625,"y":0.53125}"#));
+    let mv = r#"{"coordinates":[0.5,0.5],"action":{"kind":"move"}}"#;
+    let roi_err = text(&run_one("roi-bad", mv.into(), true, 1).stderr);
+    assert!(roi_err.contains("invalid `coordinates` value ([0.5, 0.5])"));
+    let bad0 = r#"{"coordinates":[0.5,0.5],"action":{"kind":"move","x":0.1,"y":0.2}}"#;
+    let ok1 = r#"{"action":{"kind":"move","x":0.5,"y":0.5}}"#;
+    let retry = FakeHttpServer::start(move |i, req| match i {
+        0 => (200, tool_turn(i, bad0, "")),
+        1 => {
+            assert!(req.body.contains("invalid_tool_arguments") && req.body.contains("[0.5, 0.5]"));
+            (200, tool_turn(i, ok1, ""))
+        }
+        _ => (200, chat(&["Recovered."])),
+    });
+    let cfg = config("openai-compat", &retry.url(), "", "brain");
+    let out = output(TempSandbox::new("retry-coord").run(&cfg).args(dbg), 0);
+    assert!(text(&out.stderr).contains("rejected tool call arguments"));
+    let rdoc = json(str_out(&out.stdout));
+    let pt = &rdoc["effects"].array()[0]["action"]["move"]["target"]["point"];
+    assert_eq!(*pt, json(r#"{"x":0.5,"y":0.5}"#));
+    let msb = TempSandbox::new("mcp-coord-strict");
+    let mut mcp = McpClient::start(
+        msb.command()
+            .args(["mcp", "--observation-json", "obs.json"]),
+    );
+    let reply = mcp.call(
+        "desktop_act",
+        r#"{"coordinates":[0.5,0.5],"action":{"move":{}}}"#,
+    );
+    assert_eq!(reply["error"]["code"], json("-32602"));
+    assert!(reply["error"]["message"].text().contains("[0.5, 0.5]"));
+    mcp.finish(true);
+}

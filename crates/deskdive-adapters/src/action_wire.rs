@@ -70,6 +70,58 @@ pub(super) fn decode_pixel_rect(value: &Value) -> WireResult<PixelRect> {
     Ok(rect)
 }
 
+const MAX_SHAPE_CHARS: usize = 240;
+const SAFE_KEYWORDS: &str = "source_normalized automatic client_managed left right middle move click drag scroll text type_text key press_key hold release release_all wait inspect circle box normalized_rect arrow label";
+
+pub(crate) fn describe_value_shape(value: &Value) -> String {
+    let mut out = format_shape(value, None, 0);
+    if out.len() > MAX_SHAPE_CHARS {
+        out.truncate(MAX_SHAPE_CHARS);
+        out.push_str("...");
+    }
+    out
+}
+
+fn format_shape(value: &Value, key: Option<&str>, depth: usize) -> String {
+    let join = |mut items: Vec<String>, len: usize, cap: usize| {
+        if len > cap {
+            items.push(format!("... ({len})"));
+        }
+        items.join(", ")
+    };
+    let is_safe_key = |k: &str| {
+        !k.is_empty()
+            && k.len() <= 24
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s)
+            if matches!(key, Some("kind" | "button" | "post_action" | "coordinates"))
+                && SAFE_KEYWORDS.split(' ').any(|kw| kw == s) =>
+        {
+            format!("\"{s}\"")
+        }
+        Value::String(s) => format!("string(len={})", s.chars().count()),
+        Value::Array(a) if depth >= 4 => format!("array(len={})", a.len()),
+        Value::Array(a) => {
+            let v = a.iter().take(4).map(|x| format_shape(x, None, depth + 1));
+            format!("[{}]", join(v.collect(), a.len(), 4))
+        }
+        Value::Object(m) if depth >= 4 => format!("object(keys={})", m.len()),
+        Value::Object(m) => {
+            let v = m.iter().take(8).map(|(k, x)| {
+                let k_str = if is_safe_key(k) { k } else { "<key>" };
+                format!("{k_str}: {}", format_shape(x, Some(k), depth + 1))
+            });
+            format!("{{{}}}", join(v.collect(), m.len(), 8))
+        }
+    }
+}
+
 pub(super) fn decode_coordinates(value: Option<&Value>) -> WireResult<CoordinateSpace> {
     let Some(value) = value else {
         return Ok(CoordinateSpace::SourceNormalized);
@@ -77,12 +129,22 @@ pub(super) fn decode_coordinates(value: Option<&Value>) -> WireResult<Coordinate
     if value == "source_normalized" {
         return Ok(CoordinateSpace::SourceNormalized);
     }
-    if let ("view_normalized", id) = variant(value, "coordinates")?
-        && let Some(view_id) = id.as_u64().or_else(|| id.as_str()?.parse().ok())
+    if let Some(obj) = value.as_object()
+        && obj.len() == 1
+        && let Some(id) = obj.get("view_normalized")
     {
-        return Ok(CoordinateSpace::ViewNormalized { view_id });
+        if let Some(view_id) = id.as_u64().or_else(|| id.as_str()?.parse().ok()) {
+            return Ok(CoordinateSpace::ViewNormalized { view_id });
+        }
+        return Err(invalid(format!(
+            "invalid `coordinates` value ({}): `view_normalized` requires an unsigned integer observation_id",
+            describe_value_shape(value),
+        )));
     }
-    Err(invalid("invalid coordinates value"))
+    Err(invalid(format!(
+        "invalid `coordinates` value ({}): expected \"source_normalized\" or {{\"view_normalized\": <observation_id>}}; put x/y coordinates inside `action`",
+        describe_value_shape(value),
+    )))
 }
 
 /// Unit interpretation for raw coordinates before canonicalization.
@@ -256,6 +318,15 @@ pub(super) fn node_bounds_to_point_and_rect(
     ))
 }
 
+fn decode_coord_axis(axis: &'static str, value: &Value) -> WireResult<f64> {
+    value.as_f64().ok_or_else(|| {
+        invalid(format!(
+            "invalid coordinate `{axis}` ({}): expected finite number in 0.0..=1.0 or 0..=1000",
+            describe_value_shape(value),
+        ))
+    })
+}
+
 fn decode_point(
     view: &ObservationRef,
     space: CoordinateSpace,
@@ -263,14 +334,20 @@ fn decode_point(
 ) -> WireResult<NormalizedPoint> {
     let (x, y) = match value.as_array().map(Vec::as_slice) {
         Some([x, y]) => (x, y),
-        _ => (field(value, "x")?, field(value, "y")?),
+        Some(_) => {
+            return Err(invalid(format!(
+                "invalid point coordinates ({}): expected [x, y] or {{\"x\": ..., \"y\": ...}}",
+                describe_value_shape(value),
+            )));
+        }
+        None => (field(value, "x")?, field(value, "y")?),
     };
     normalize_point(
         view,
         space,
         CoordinateUnit::Auto,
-        f64::deserialize(x)?,
-        f64::deserialize(y)?,
+        decode_coord_axis("x", x)?,
+        decode_coord_axis("y", y)?,
     )
 }
 
@@ -411,6 +488,9 @@ fn wait_duration(body: &Value) -> WireResult<Duration> {
 impl ActionDecoder<'_> {
     fn decode_target(&self, value: &Value) -> WireResult<Target> {
         if let Some(point) = value.get("point") {
+            if point.is_object() {
+                checked_object(point, &["x", "y"])?;
+            }
             return Ok(Target::Point(decode_point(self.view, self.space, point)?));
         }
         if let Some(query) = value.as_str().or(optional(value, "query")?) {
@@ -472,6 +552,8 @@ impl ActionDecoder<'_> {
                 if body.get("x").is_some()
                     || body.get("y").is_some()
                     || body.get("target").is_some()
+                    || body.get("point").is_some()
+                    || body.get("coordinates").is_some()
                 {
                     return Err(invalid(
                         "text does not accept coordinates or target; click the input field first, then call text",

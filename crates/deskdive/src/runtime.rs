@@ -842,7 +842,7 @@ fn system_prompt(mode: ExecutionMode, locale: Option<&str>) -> String {
     }
     if mode == ExecutionMode::Run {
         sys_text.push_str(
-            " Use desktop_act with physical input actions (click/move/drag/scroll/text/key/wait) to complete the user's goal directly; do not emit overlay shapes unless guiding visually, and stop without tool calls only once the goal is complete or blocked.",
+            " Use desktop_act with physical input actions (click/move/drag/scroll/text/key/wait) to complete the user's goal directly; put normalized x/y (0.0..=1.0 or 0..=1000) inside action (e.g. {\"action\":{\"kind\":\"move\",\"x\":0.5,\"y\":0.5}}) and omit coordinates unless targeting a cropped view; do not emit overlay shapes unless guiding visually, and stop without tool calls only once the goal is complete or blocked.",
         );
     }
     sys_text
@@ -1074,7 +1074,7 @@ async fn execute_http_session(ctx: SessionCtx<'_>) -> Result<RunReport, String> 
                 "ok": false,
                 "error": "invalid_tool_arguments",
                 "detail": detail,
-                "hint": "Fix the arguments to match the tool schema and retry.",
+                "hint": "Fix the arguments to match the tool schema (put x/y inside action, e.g. {\"action\":{\"kind\":\"move\",\"x\":0.5,\"y\":0.5}}) and retry.",
             })
             .to_string();
             push_turn_feedback(

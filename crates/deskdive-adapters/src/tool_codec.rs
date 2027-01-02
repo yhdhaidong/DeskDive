@@ -11,7 +11,7 @@ use deskdive_core::{
     ObservationRef, PixelRect, PostActionMode, SemanticAction, Target, ToolCodec, ToolDefinition,
     ToolDefinitions, ToolResult, TurnContent, TurnToolCall,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
@@ -168,6 +168,9 @@ pub struct JsonToolCodec;
 pub struct XmlTagCodec;
 
 fn shared_tool_definitions() -> ToolDefinitions {
+    let xy =
+        json!({"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}});
+    let (num, int) = (json!({"type": "number"}), json!({"type": "integer"}));
     ToolDefinitions(vec![
         ToolDefinition {
             name: "desktop_act".to_string(),
@@ -176,11 +179,19 @@ fn shared_tool_definitions() -> ToolDefinitions {
                 "type": "object",
                 "properties": {
                     "coordinates": {
-                        "description": "Optional coordinate space; omit for default \"source_normalized\", or pass {\"view_normalized\": observation_id}. Do NOT put x/y coordinates here."
+                        "description": "Optional coordinate space ONLY (not x/y): omit for default \"source_normalized\", or pass {\"view_normalized\": observation_id}. Put x/y coordinates inside \"action\"."
                     },
                     "action": {
                         "type": "object",
-                        "description": "Elementary desktop action object using \"kind\" and normalized 0.0..=1.0 (or 0..=1000) coordinates: {\"kind\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1}, {\"kind\":\"move\",\"x\":0.5,\"y\":0.5}, {\"kind\":\"drag\",\"from\":{\"x\":0.2,\"y\":0.2},\"to\":{\"x\":0.6,\"y\":0.6}}, {\"kind\":\"scroll\",\"x\":0.5,\"y\":0.5,\"delta\":3} (positive delta scrolls DOWN, negative delta scrolls UP), {\"kind\":\"text\",\"text\":\"hello\"} (types into the currently focused element; click the target input field first), {\"kind\":\"key\",\"chord\":[\"Enter\"]}, {\"kind\":\"wait\",\"ms\":300}, {\"kind\":\"release_all\"}. For guidance overlays ONLY (Guide mode or --hud), pass exactly one shape key: circle ({center:{x,y},radius_px}), box ({bounds:{x,y,width,height}}), normalized_rect ({top_left,bottom_right}), arrow ({from,to}), or label ({at,text})."
+                        "description": "Elementary desktop action object using \"kind\" and normalized 0.0..=1.0 (or 0..=1000) coordinates: {\"kind\":\"click\",\"x\":0.5,\"y\":0.5,\"button\":\"left\",\"count\":1}, {\"kind\":\"move\",\"x\":0.5,\"y\":0.5}, {\"kind\":\"drag\",\"from\":{\"x\":0.2,\"y\":0.2},\"to\":{\"x\":0.6,\"y\":0.6}}, {\"kind\":\"scroll\",\"x\":0.5,\"y\":0.5,\"delta\":3} (positive delta scrolls DOWN, negative delta scrolls UP), {\"kind\":\"text\",\"text\":\"hello\"} (types into the currently focused element; click the target input field first), {\"kind\":\"key\",\"chord\":[\"Enter\"]}, {\"kind\":\"wait\",\"ms\":300}, {\"kind\":\"release_all\"}. For guidance overlays ONLY (Guide mode or --hud), pass exactly one shape key: circle ({center:{x,y},radius_px}), box ({bounds:{x,y,width,height}}), normalized_rect ({top_left,bottom_right}), arrow ({from,to}), or label ({at,text}).",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["click", "move", "drag", "scroll", "text", "key", "wait", "hold", "release", "release_all", "inspect"]},
+                            "x": num, "y": num, "from": xy, "to": xy,
+                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "count": int, "delta": int, "ms": int,
+                            "text": {"type": "string"},
+                            "chord": {"type": "array", "items": {"type": "string"}}
+                        }
                     },
                     "update": {
                         "type": "object",
@@ -395,11 +406,10 @@ impl IncrementalToolDecoder {
         let structured = calls.iter().map(|tc| {
             let text = tc.arguments.trim();
             let text = if text.is_empty() { "{}" } else { text };
-            let proposal = serde_json::from_str(text)
-                .map_err(|e| ToolDecodeError::InvalidJson(format!("{e}: {text}")))
-                .and_then(|args| {
-                    decode_json_tool_call(&self.view, tc.id.clone(), tc.index, &tc.name, &args)
-                });
+            let proposal = parse_tool_json(&tc.name, &tc.id, text).and_then(|args| {
+                decode_json_tool_call(&self.view, tc.id.clone(), tc.index, &tc.name, &args)
+                    .inspect_err(|err| log_rejected_tool(&tc.name, &tc.id, &args, err))
+            });
             (tc.id.clone(), proposal)
         });
         let inline = std::mem::take(&mut self.inline_proposals)
@@ -609,14 +619,14 @@ impl IncrementalToolDecoder {
         let trimmed = raw.trim();
         let call_id = self.alloc_inline_call_id();
         if trimmed.starts_with('{') {
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| ToolDecodeError::InvalidJson(format!("{e}: {trimmed}")))?;
+            let val = parse_tool_json("inline_tool_call", &call_id, trimmed)?;
             let name = val
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("desktop_act");
             let args = val.get("arguments").unwrap_or(&val);
-            return decode_json_tool_call(&self.view, call_id, None, name, args);
+            return decode_json_tool_call(&self.view, call_id.clone(), None, name, args)
+                .inspect_err(|err| log_rejected_tool(name, &call_id, args, err));
         }
         parse_xml_action_expr(&self.view, call_id, trimmed)
     }
@@ -632,6 +642,91 @@ impl IncrementalToolDecoder {
     }
 }
 
+fn log_rejected_tool(tool: &str, call_id: &str, args: &Value, err: &ToolDecodeError) {
+    let shape = action_wire::describe_value_shape(args);
+    tracing::debug!(target: "deskdive::tool", tool, call_id, error = %err, args_shape = %shape, "rejected tool call arguments");
+}
+
+fn parse_tool_json(tool: &str, call_id: &str, text: &str) -> Result<Value, ToolDecodeError> {
+    serde_json::from_str(text).map_err(|e| {
+        tracing::debug!(target: "deskdive::tool", tool, call_id, raw_len = text.len(), error = %e, "rejected malformed JSON tool call arguments");
+        ToolDecodeError::InvalidJson(format!("{e}: {text}"))
+    })
+}
+
+fn is_point_value(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.len() == 2 && a[0].is_number() && a[1].is_number(),
+        Value::Object(o) => {
+            o.len() == 2
+                && o.get("x").is_some_and(Value::is_number)
+                && o.get("y").is_some_and(Value::is_number)
+        }
+        _ => false,
+    }
+}
+
+fn pointer_body_mut(action: &mut Value) -> Option<&mut Map<String, Value>> {
+    let obj = action.as_object_mut()?;
+    let ptr = |k: &str| matches!(k, "move" | "click" | "scroll");
+    if obj.get("kind").and_then(Value::as_str).is_some_and(ptr) {
+        return Some(obj);
+    }
+    (obj.len() == 1)
+        .then(|| obj.iter_mut().next())
+        .flatten()
+        .filter(|(k, _)| ptr(k))
+        .and_then(|(_, v)| v.as_object_mut())
+}
+
+fn prepare_act_args(
+    view: &ObservationRef,
+    call_id: &str,
+    map: &Map<String, Value>,
+) -> Result<Value, ToolDecodeError> {
+    let target_keys = "x y point target query node node_id";
+    let has_target = |b: &Map<String, Value>| target_keys.split(' ').any(|k| b.contains_key(k));
+    let top_opt = "coordinates post_action return_observation action update workflow";
+    let mut obj = map.clone();
+    obj.retain(|k, v| !(v.is_null() && top_opt.split(' ').any(|o| o == k)));
+    if let Some(body) = obj.get_mut("action").and_then(pointer_body_mut) {
+        body.retain(|k, v| !(v.is_null() && matches!(k.as_str(), "button" | "count")));
+        if let Some(coords) = body.remove("coordinates") {
+            if has_target(body) {
+                return Err(ToolDecodeError::InvalidParameter(
+                    "ambiguous target: `action` specifies both `coordinates` and an explicit target/x/y"
+                        .into(),
+                ));
+            }
+            if !is_point_value(&coords) {
+                let shape = action_wire::describe_value_shape(&coords);
+                return Err(ToolDecodeError::InvalidParameter(format!(
+                    "invalid `action.coordinates` value ({shape}): expected [x, y] or {{\"x\": ..., \"y\": ...}} with finite numbers"
+                )));
+            }
+            body.insert("point".into(), coords);
+            tracing::debug!(target: "deskdive::tool", call_id, "normalized action.coordinates point into action.point");
+        }
+    }
+    // Promote top-level x/y coordinates only on uncropped full-source frames for targetless pointer actions.
+    let promote = view.roi.is_none()
+        && !obj.contains_key("update")
+        && !obj.contains_key("workflow")
+        && obj.get("coordinates").is_some_and(is_point_value)
+        && obj
+            .get_mut("action")
+            .and_then(pointer_body_mut)
+            .is_some_and(|b| !has_target(b));
+    if promote && let Some(point) = obj.remove("coordinates") {
+        let shape = action_wire::describe_value_shape(&point);
+        tracing::debug!(target: "deskdive::tool", call_id, coordinates = %shape, "normalized top-level point coordinates into action");
+        if let Some(body) = obj.get_mut("action").and_then(pointer_body_mut) {
+            body.insert("point".into(), point);
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
 fn decode_json_tool_call(
     view: &ObservationRef,
     call_id: String,
@@ -644,12 +739,16 @@ fn decode_json_tool_call(
             "unknown tool {raw_name:?}"
         )));
     }
-    if !args.is_object() {
+    let Some(map) = args.as_object() else {
         return Err(ToolDecodeError::InvalidParameter(
             "expected an arguments object".into(),
         ));
-    }
-    let (post_action, return_observation) = decode_options(args)?;
+    };
+    let prepared = (raw_name == "desktop_act")
+        .then(|| prepare_act_args(view, &call_id, map))
+        .transpose()?;
+    let effective = prepared.as_ref().unwrap_or(args);
+    let (post_action, return_observation) = decode_options(effective)?;
     let payload = if raw_name == "desktop_observe" {
         let roi = args
             .get("roi")
@@ -681,8 +780,8 @@ fn decode_json_tool_call(
             max_size,
         })
     } else {
-        let space = decode_coordinates(args.get("coordinates"))?;
-        match decode_payload(view, space, args)? {
+        let space = decode_coordinates(effective.get("coordinates"))?;
+        match decode_payload(view, space, effective)? {
             ParsedActPayload::Action(action) => DecodedPayload::Action(action),
             ParsedActPayload::Sequence(seq) => DecodedPayload::Sequence(seq),
             ParsedActPayload::Semantic(semantic) => DecodedPayload::Semantic(semantic),
